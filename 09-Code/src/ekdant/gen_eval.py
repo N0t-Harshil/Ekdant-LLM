@@ -37,7 +37,7 @@ import torch
 import torch.nn.functional as F
 
 from ekdant.backbone import (_offline_first, apply_hf_token, load_backbone,
-                             load_complete_tokenizer, load_tokenizer)
+                             load_complete_tokenizer, load_tokenizer, native_bf16)
 from ekdant.data import LETTERS, load_examples
 from ekdant.model import EkdantLM, V2Config
 
@@ -639,7 +639,7 @@ def knows(conf: Sequence[float], right: Sequence[int]) -> Dict[str, float]:
 
 
 def _autocast(device):
-    if device.type == "cuda" and torch.cuda.is_bf16_supported():
+    if native_bf16(device):
         return lambda: torch.autocast("cuda", dtype=torch.bfloat16)
     return lambda: torch.autocast(device.type, enabled=False)
 

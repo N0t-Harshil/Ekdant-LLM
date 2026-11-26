@@ -120,7 +120,9 @@ questions are removed from all training data. Both arms use the one config
 `configs/ekdant_v0.1.0.json`; only `--variant` (and `--addon-layer`) differ.
 
 **Phase 3 — sanity run (one seed, end placement and layer 20, SmolLM2 frozen
-for the first 2,000 steps).** It must train without non-finite steps, every
+for the first 200 steps).** The v0.1.0 stage 1 is small (about 16,700
+training rows, about 520 optimiser steps at batch 32), so a 2,000-step warm-up
+would freeze SmolLM2 for the whole of stage 1; 200 steps is about 40 %. It must train without non-finite steps, every
 role must get a gradient (`gr=` in the log, five non-zero numbers), the gate
 must not pick one candidate everywhere (`sel=` = how often each of h / R1 /
 R2 / R3 / R4 wins; `H=` = gate entropy, ln 5 = 1.609 is "undecided"), and the
@@ -134,8 +136,8 @@ cd ~/work/Ekdant-LLM && git pull && cd 09-Code
 python -m pytest -q > pytest.log 2>&1; echo "pytest exit $?"; tail -1 pytest.log
 FLAGS="--task gen --batch-size 8 --grad-accum 4 --epochs 1 --ft-epochs 3 --min-free-gb 30 --stage1 reasoning --medlfqa --config configs/ekdant_v0.1.0.json"
 CUDA_VISIBLE_DEVICES=1 nohup python -m ekdant.train $FLAGS --variant baseline --out runs/v010_base_s17 > v010_base_s17.log 2>&1 &
-CUDA_VISIBLE_DEVICES=2 nohup python -m ekdant.train $FLAGS --variant sandbox --addon-layer -1 --l2-warmup 2000 --out runs/v010_end_s17 > v010_end_s17.log 2>&1 &
-CUDA_VISIBLE_DEVICES=3 nohup python -m ekdant.train $FLAGS --variant sandbox --addon-layer 20 --l2-warmup 2000 --out runs/v010_l20_s17 > v010_l20_s17.log 2>&1 &
+CUDA_VISIBLE_DEVICES=2 nohup python -m ekdant.train $FLAGS --variant sandbox --addon-layer -1 --l2-warmup 200 --out runs/v010_end_s17 > v010_end_s17.log 2>&1 &
+CUDA_VISIBLE_DEVICES=3 nohup python -m ekdant.train $FLAGS --variant sandbox --addon-layer 20 --l2-warmup 200 --out runs/v010_l20_s17 > v010_l20_s17.log 2>&1 &
 ```
 
 Then compare and run the candidate ablation (which candidate carries the
@@ -170,12 +172,20 @@ against the same run without it, same seed:
 BEST="--variant sandbox --addon-layer -1"
 CUDA_VISIBLE_DEVICES=1 nohup python -m ekdant.train $FLAGS $BEST --r3-loss 0.1 --out runs/v010_r3_s17 > v010_r3_s17.log 2>&1 &
 CUDA_VISIBLE_DEVICES=2 nohup python -m ekdant.train $FLAGS $BEST --cand-loss 0.1 --out runs/v010_cand_s17 > v010_cand_s17.log 2>&1 &
-CUDA_VISIBLE_DEVICES=3 nohup python -m ekdant.train $FLAGS $BEST --explore 0.05 --explore-steps 1000 --out runs/v010_explore_s17 > v010_explore_s17.log 2>&1 &
+CUDA_VISIBLE_DEVICES=3 nohup python -m ekdant.train $FLAGS $BEST --explore 0.05 --explore-steps 200 --out runs/v010_explore_s17 > v010_explore_s17.log 2>&1 &
 ```
 
 The log shows each term (`r3=`, `cand=`, `entropy=`). Weights 0.1 / 0.1 /
 0.05 are first settings, not tuned; the candidate loss adds about four
 output-layer passes over the answer tokens per step.
+
+**On Google Colab with a T4 (2026-11-26, no pod access).** The T4 has 16 GB
+and no native bf16, so it trains in float32 (T66) and needs a smaller batch:
+`--batch-size 2 --grad-accum 16` (same effective batch 32; **every arm of a
+comparison must use the same setting**) and `--min-free-gb 10`. Keep `--out`
+on Google Drive; after a disconnect, rerun with `--resume`. A TPU (v5e) is not
+supported: the code is CUDA-only. Measure memory and speed first with a short
+run (`--limit 200`) before the full runs.
 
 A depth counts as better only if its MedLFQA perplexity CI against
 `v010_base` excludes 0 **and** comprehensiveness or hallucination improves

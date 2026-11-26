@@ -186,3 +186,22 @@ def test_tokenizer_still_incomplete_online_is_refused(monkeypatch):
     monkeypatch.setattr(B, "_hub_offline", lambda off: None)
     with pytest.raises(ValueError):
         B.load_complete_tokenizer(lambda: _Tok(5), min_size=1000)
+
+
+def test_emulated_bf16_is_not_used(monkeypatch):
+    """T66: on a T4 PyTorch >= 2.3 reports bf16 as supported through
+    emulation; training must then run in float32, not emulated bf16."""
+    import ekdant.backbone as B
+
+    calls = {}
+
+    def fake(including_emulation=True):
+        calls["emulation"] = including_emulation
+        return including_emulation          # a T4: only emulated bf16
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", fake)
+    assert B.native_bf16(torch.device("cuda")) is False
+    assert calls["emulation"] is False
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: True)
+    assert B.native_bf16(torch.device("cuda")) is True       # an A100
+    assert B.native_bf16(torch.device("cpu")) is False

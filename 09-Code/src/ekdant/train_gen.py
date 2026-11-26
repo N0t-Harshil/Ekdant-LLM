@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
-from ekdant.backbone import apply_hf_token, load_backbone, load_tokenizer
+from ekdant.backbone import apply_hf_token, load_backbone, load_tokenizer, native_bf16
 from ekdant.gen_data import (
     GenDataset,
     evidence_examples,
@@ -563,7 +563,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     if ckpt is not None:
         model.load_state_dict(ckpt["model"])
         opt.load_state_dict(ckpt["optimizer"])
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    use_bf16 = native_bf16(device)       # T66: a T4 trains in float32
     autocast = (lambda: torch.autocast("cuda", dtype=torch.bfloat16)) \
         if use_bf16 else (lambda: torch.autocast(device.type, enabled=False))
     pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id

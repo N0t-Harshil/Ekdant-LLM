@@ -46,6 +46,21 @@ def load_complete_tokenizer(load: Callable[[], T], min_size: int) -> T:
     return tok
 
 
+def native_bf16(device) -> bool:
+    """True only for a CUDA GPU with *native* bfloat16 (A100, L4, H100, ...).
+    Since PyTorch 2.3 ``is_bf16_supported()`` also says True when bf16 is only
+    emulated (T4, Colab's free GPU): autocast would then run slow emulated
+    bf16.  Such GPUs train in float32 instead (T66)."""
+    import torch
+
+    if getattr(device, "type", device) != "cuda":
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:          # PyTorch < 2.3 has no emulation and no argument
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def apply_hf_token(path: str) -> str:
     """Make a Hugging Face token available to downloads without ever
     logging or storing it.  ``HF_TOKEN`` in the environment wins; otherwise
