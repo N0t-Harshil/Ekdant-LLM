@@ -9,7 +9,7 @@ Three layers, cheapest first. Nothing below needs a GPU except the real runs.
 ## Layer 1 — Unit suite (CPU, ~10 s)
 
 ```bash
-cd 09-Code && pip install -e .[dev] && pytest -q      # 405 tests
+cd 09-Code && pip install -e .[dev] && pytest -q      # 425 tests
 ```
 
 | File | Tests | What it pins down |
@@ -42,6 +42,7 @@ cd 09-Code && pip install -e .[dev] && pytest -q      # 405 tests
 | `test_multisite.py` (v2.2) | 15 | the same L2 at several depths: identity at init, one shared Sandbox (and the separate-copies switch), every site's gate gets gradient, KV-cache step = full forward, all gates in one LR group, per-site gate magnitudes, the shipped multi config; the mix (T40): identity at init, an end site sharing the one Sandbox, the end site acts on the output, KV-cache equality, L2 checkpointing gives identical loss and gradients, `addon_final` needs `addon_layers`, the shipped mix config (+ `test_multisite_run_end_to_end`, `test_mix_run_end_to_end` in `test_train_gen.py`: weights stay shared after checkpointing) |
 | `test_midlayer.py` (v2.1) | 8 | L2 after decoder layer k: identity at init, its change at token t reaches later tokens' predictions and never earlier ones while the final placement reaches none, KV-cache step = full forward, bounded against massive activations, layer validation, separate gate LR group and `--gate-lr 1e-3`, shipped configs (layer 20; `v2_sandbox_final.json` = −1) |
 | `test_sandbox_v01.py` (T64) | 43 | sandbox v0.1.0: a no-op at init (alone and in the model after layer 1, 2 and at the end), shapes, gate weights float32 / non-negative / sum to 1 (0.2 each at init), h kept as candidate 0, R1's change orthogonal to the state, the four roles differ, gradients reach every role and the gate, causal (alone and through the model), a forced candidate gives one-hot weights; in the model: L2 off = backbone, trained weights change the output, the change follows the stream's size, a KV-cache step equals the full forward (layer 2 and end), checkpoint round trip, invalid configs refused, old configs still build the v0.0.x sandbox, the one v0.1.0 config serves both arms, `force_candidate` restores soft selection; diagnostics' ranges, padding ignored, per-role gradient norms, `--addon-layer` and its resume check; the v0.1.0 config has `max_answer` 768; role objectives: off by default (loss = plain CE), the R3 objective trains R3 and its probe, the candidate loss needs the end placement and trains candidates the gate ignores, none runs in evaluation, the exploration bonus lowers the loss by λ·H and fades to 0, the flags are written into the config |
+| `test_sandbox_v02.py` (T67) | 20 | sandbox v0.2.0: a no-op at init with uniform two-level routing (keep h = 1/(G+1)), weights normalised and causal, equals the backbone at init (end, layer 2), cached generation exact; outcome-trained selection trains branches and both router levels (v0.2.0) and v0.1.0's roles and gate even when the gate picks h; the scored candidates' log-probs form a distribution; WTA and balancing off by default and in evaluation; balancing adds its term; invalid configs refused; the v0.2.0 config serves both arms |
 | `test_requirements.py` | 2 | `requirements.txt` lists exactly the `pyproject.toml` dependencies, and `transformers` stays pinned `<5` for PyTorch 2.2 (T30) |
 
 ## Layer 2 — Smoke run per arm (~2 min)

@@ -574,6 +574,11 @@ class SandboxV01(nn.Module):
         self.explore_weight = 0.0
         self.last_r3_logit: Optional[torch.Tensor] = None
         self.last_entropy: Optional[torch.Tensor] = None
+        # outcome-trained selection (T67): when ``wta`` is set, each training
+        # forward keeps the candidates' changes and the gate's log-probs
+        self.wta = False
+        self.wta_deltas: Optional[torch.Tensor] = None
+        self._wta_logp: Optional[torch.Tensor] = None
         # what EkdantLM.think / GatedAddOn expect of a sandbox
         self.debate_passes = 1
         self.steps = 0
@@ -637,8 +642,17 @@ class SandboxV01(nn.Module):
         if self.explore_weight > 0 and self.training and self.force is None:
             ent = -(p * p.clamp_min(1e-12).log()).sum(0)                    # [B,T], grad
             self.last_entropy = masked_mean_bt(ent, mask)
+        self.wta_deltas = self._wta_logp = None
+        if self.wta and self.training:
+            self.wta_deltas = torch.cat([torch.zeros_like(deltas[:1]), deltas], dim=0)
+            self._wta_logp = s.log_softmax(dim=0).permute(1, 2, 0)          # [B,T,5]
         aux = self._diagnostics(p, cand, deltas, mask)
         return SandboxOutput(consensus, cand, aux, None, p.permute(1, 2, 0).contiguous())
+
+    def wta_logp(self, keep: torch.Tensor) -> torch.Tensor:
+        """[N, K] log-probability the gate gives each scored candidate (the
+        rows of ``wta_deltas``) at the trained positions ``keep`` [B, T-1]."""
+        return self._wta_logp[:, :-1][keep]
 
     @staticmethod
     @torch.no_grad()
@@ -646,12 +660,14 @@ class SandboxV01(nn.Module):
                      mask: Optional[torch.Tensor]) -> Dict[str, torch.Tensor]:
         """Selection and collapse diagnostics over real tokens (spec §8.2)."""
         p = p.float()
-        top = F.one_hot(p.argmax(0), 5).float().permute(2, 0, 1)            # [5,B,T]
+        top = F.one_hot(p.argmax(0), p.shape[0]).float().permute(2, 0, 1)  # [K,B,T]
         ent = -(p * p.clamp_min(1e-12).log()).sum(0)                         # [B,T]
-        c = cand.float()
+        # cosine of the proposed *changes*: the candidates themselves share
+        # the model's state and always looked alike (0.98-1.0, T67)
+        c = deltas.float()
         c = c / c.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-        cos = torch.einsum("ibtd,jbtd->ijbt", c, c)                          # [5,5,B,T]
-        rms = deltas.float().pow(2).mean(-1).sqrt()                          # [4,B,T]
+        cos = torch.einsum("ibtd,jbtd->ijbt", c, c)                          # [K-1,K-1,B,T]
+        rms = deltas.float().pow(2).mean(-1).sqrt()                          # [K-1,B,T]
         return {"sel_p": masked_mean_bt(p, mask),
                 "sel_top": masked_mean_bt(top, mask),
                 "sel_entropy": masked_mean_bt(ent, mask),
@@ -659,9 +675,119 @@ class SandboxV01(nn.Module):
                 "delta_rms": masked_mean_bt(rms, mask)}
 
 
+class SandboxV02(SandboxV01):
+    """The sandbox v0.2.0 (T67): a tree of specialist branches.  ``groups``
+    x ``leaves`` small generators each propose a change of the state; a
+    two-level router weighs "keep h" or a group (level 1) and a branch inside
+    that group (level 2): p(g, l) = p1(g) p2(l | g).  Branch specialties are
+    not named: trained with ``wta`` (outcome-trained selection, end placement
+    only), the branch whose candidate predicts the next token best wins, and
+    the router learns to predict the winner.  Only the router's top group is
+    scored, so training costs 1 + ``leaves`` output-head passes.  Reuses the
+    v0.1.0 memory, read, diagnostics and the ``force`` switch (index into
+    [h, group 0 leaf 0, ...])."""
+
+    def __init__(self, dim: int, heads: int = 0, groups: int = 4, leaves: int = 5,
+                 hidden_ratio: float = 1.25):
+        nn.Module.__init__(self)
+        heads = heads or max(1, dim // 64)
+        if dim % heads:
+            raise ValueError(f"sandbox_heads {heads} must divide dim {dim}")
+        if groups < 1 or leaves < 1:
+            raise ValueError(f"groups and leaves must be >= 1, got {groups}, {leaves}")
+        self.dim, self.heads, self.groups, self.leaves = dim, heads, groups, leaves
+        hidden = int(dim * hidden_ratio)
+        self.mem_norm = RMSNorm(dim)
+        self.mem_key = nn.Linear(dim, dim, bias=False)
+        self.q = nn.Linear(dim, dim, bias=False)
+        self.branches = nn.ModuleList([_generator(2 * dim, hidden, dim)
+                                       for _ in range(groups * leaves)])
+        self.route1 = nn.Linear(2 * dim, groups + 1)      # "keep h" + one per group
+        self.route2 = nn.Linear(2 * dim, groups * leaves)
+        for r in (self.route1, self.route2):              # uniform at step 0
+            nn.init.zeros_(r.weight)
+            nn.init.zeros_(r.bias)
+        self.force: Optional[int] = None
+        self.r3_probe = None
+        self.explore_weight = 0.0
+        self.last_r3_logit = self.last_entropy = None
+        self.wta = False
+        self.wta_deltas: Optional[torch.Tensor] = None
+        self._route: Optional[tuple] = None
+        self.balance = False
+        self.last_balance: Optional[torch.Tensor] = None
+        self.debate_passes = 1
+        self.steps = 0
+
+    def role_parameters(self) -> Dict[str, List[nn.Parameter]]:
+        out = {f"group{g}": [p for l in range(self.leaves)
+                             for p in self.branches[g * self.leaves + l].parameters()]
+               for g in range(self.groups)}
+        out["router"] = list(self.route1.parameters()) + list(self.route2.parameters())
+        out["read"] = (list(self.q.parameters()) + list(self.mem_norm.parameters())
+                       + list(self.mem_key.parameters()))
+        return out
+
+    def forward(self, hT: torch.Tensor,
+                mask: Optional[torch.Tensor] = None,
+                attn_mask: Optional[torch.Tensor] = None,
+                ctx: Optional[torch.Tensor] = None,
+                passes: Optional[int] = None) -> SandboxOutput:
+        x = hT
+        G, L = self.groups, self.leaves
+        mem = self.memory(x if ctx is None else ctx, x.shape[1], attn_mask)
+        z = torch.cat([x, self._read(self.q, x, mem)], dim=-1)
+        deltas = torch.stack([f(z) for f in self.branches], dim=0)          # [G*L,B,T,D]
+        feat = torch.cat([x, mem.history.type_as(x)], dim=-1)
+        lp1 = self.route1(feat).float().log_softmax(-1)                     # [B,T,1+G]
+        lp2 = self.route2(feat).float().view(*x.shape[:2], G, L).log_softmax(-1)
+        logp = torch.cat([lp1[..., :1], (lp1[..., 1:, None] + lp2).flatten(-2)], -1)
+        K = 1 + G * L
+        if self.force is not None:
+            p = F.one_hot(torch.full(x.shape[:2], int(self.force), dtype=torch.long,
+                                     device=x.device), K).float().permute(2, 0, 1)
+        else:
+            p = logp.exp().permute(2, 0, 1)                                  # [K,B,T]
+        consensus = (p[1:].unsqueeze(-1).type_as(deltas) * deltas).sum(0)
+        cand = torch.cat([x.unsqueeze(0), x.unsqueeze(0) + deltas], dim=0)
+        self.last_entropy = None
+        if self.explore_weight > 0 and self.training and self.force is None:
+            self.last_entropy = masked_mean_bt(-(p * logp.permute(2, 0, 1)).sum(0), mask)
+        self.wta_deltas = self._route = self.last_balance = None
+        if self.training and (self.wta or self.balance):
+            grp = lp1[..., 1:].detach().argmax(-1)                          # [B,T] top group
+            if self.wta:
+                B, T, D = x.shape
+                tree = deltas.view(G, L, B, T, D).permute(2, 3, 0, 1, 4)    # [B,T,G,L,D]
+                idx = grp.view(B, T, 1, 1, 1).expand(B, T, 1, L, D)
+                sel = tree.gather(2, idx).squeeze(2).permute(2, 0, 1, 3)    # [L,B,T,D]
+                self.wta_deltas = torch.cat([torch.zeros_like(sel[:1]), sel], dim=0)
+                self._route = (lp1, lp2, grp)
+            if self.balance:
+                # Switch-style load balancing over the groups (h excluded)
+                q = lp1[..., 1:].exp()
+                q = q / q.sum(-1, keepdim=True)
+                frac = masked_mean_bt(F.one_hot(grp, G).float().permute(2, 0, 1), mask)
+                prob = masked_mean_bt(q.permute(2, 0, 1), mask)
+                self.last_balance = G * (frac * prob).sum()
+        aux = self._diagnostics(p, cand, deltas, mask)
+        return SandboxOutput(consensus, cand, aux, None, p.permute(1, 2, 0).contiguous())
+
+    def wta_logp(self, keep: torch.Tensor) -> torch.Tensor:
+        """[N, 1+L] log p of "keep h" and of each branch of the scored group:
+        log p1(g) + log p2(l | g), so its NLL trains both router levels."""
+        lp1, lp2, grp = self._route
+        g = grp.unsqueeze(-1)
+        leaf = lp1.gather(-1, g + 1) + lp2.gather(
+            2, g.unsqueeze(-1).expand(*grp.shape, 1, self.leaves)).squeeze(2)
+        return torch.cat([lp1[..., :1], leaf], dim=-1)[:, :-1][keep]
+
+
 def build_sandbox(dim: int, version: str = "0.0.5", **kw) -> nn.Module:
     """The sandbox of a given version: 0.0.x = ``Sandbox`` (v1-v5),
-    0.1.0 = ``SandboxV01``."""
+    0.1.0 = ``SandboxV01``, 0.2.0 = ``SandboxV02`` (branch tree, T67)."""
     if version == "0.1.0":
         return SandboxV01(dim, **kw)
+    if version == "0.2.0":
+        return SandboxV02(dim, **kw)
     return Sandbox(dim, **kw)

@@ -224,7 +224,7 @@ def test_sandbox01_checkpoint_round_trip():
 
 
 @pytest.mark.parametrize("bad", [
-    dict(sandbox_version="0.2.0"),
+    dict(sandbox_version="0.3.0"),
     dict(sandbox_version="0.1.0", sandbox_select="hard"),
     dict(sandbox_version="0.1.0", addon_layers=[1, 2]),
     dict(sandbox_version="0.1.0", sandbox_confidence=True, n_sandbox=3),
@@ -291,8 +291,8 @@ def test_sandbox01_diagnostics_shapes_and_ranges():
     assert math.isclose(float(aux["sel_p"].sum()), 1.0, abs_tol=1e-5)
     assert math.isclose(float(aux["sel_top"].sum()), 1.0, abs_tol=1e-5)
     assert 0.0 <= float(aux["sel_entropy"]) <= math.log(5) + 1e-6
-    assert aux["cand_cos"].shape == (5, 5)
-    assert torch.allclose(torch.diagonal(aux["cand_cos"]), torch.ones(5), atol=1e-5)
+    assert aux["cand_cos"].shape == (4, 4)          # similarity of the four changes (T67)
+    assert torch.allclose(torch.diagonal(aux["cand_cos"]), torch.ones(4), atol=1e-5)
     assert aux["delta_rms"].shape == (4,)
     assert "spread_ratio" not in aux            # no spread floor for 0.1.0
 

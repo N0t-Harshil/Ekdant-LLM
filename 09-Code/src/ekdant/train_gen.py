@@ -299,6 +299,7 @@ def apply_role_objectives(cfg: V2Config, args) -> V2Config:
     (fresh runs): written into the config, so a resume and gen_eval rebuild
     the same model."""
     for flag, key in (("r3_loss", "sandbox_r3_loss"), ("cand_loss", "sandbox_cand_loss"),
+                      ("wta", "sandbox_wta"), ("balance", "sandbox_balance"),
                       ("explore", "sandbox_explore"), ("explore_steps", "sandbox_explore_steps")):
         v = getattr(args, flag, None)
         if v is not None:
@@ -393,6 +394,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="sandbox 0.1.0: gate-entropy bonus, fading to 0 over "
                          "--explore-steps stage-1 steps (default: the config's, 0)")
     ap.add_argument("--explore-steps", type=int, default=None)
+    ap.add_argument("--wta", type=float, default=None,
+                    help="T67 outcome-trained selection (weight; sandbox 0.1.0 / 0.2.0 "
+                         "at the end): the candidate that predicts the next token best "
+                         "wins and the router learns to pick it")
+    ap.add_argument("--balance", type=float, default=None,
+                    help="T67 sandbox 0.2.0: load balancing over the branch groups (weight)")
     ap.add_argument("--stage1", choices=("pubmedqa", "reasoning"), default="pubmedqa",
                     help="stage-1 data: PubMedQA pqa_artificial (v0.0.x protocol) or "
                          "medical-o1-reasoning-SFT, question -> reasoning -> final "
@@ -781,7 +788,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                 v01 = v01_stats(out.aux) or v01
                 if v01 is not None:
                     v01["role_losses"] = {k: float(out.aux[k]) for k in
-                                          ("loss_r3", "loss_cand", "explore_entropy")
+                                          ("lm_ce", "loss_r3", "loss_cand", "explore_entropy",
+                                           "wta_win_h", "wta_router_acc", "wta_gain",
+                                           "balance")
                                           if k in out.aux}
                 if "learned_confidence" in out.aux:      # L2 v3 (T51)
                     l2_conf = (float(out.aux["learned_confidence"]),
@@ -881,9 +890,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                             + (f"pair={pair_ema:.4f} " if pair_ema is not None else "")
                             + ("sel=" + "/".join(f"{v:.2f}" for v in v01["sel_top"])
                                + f" H={v01['sel_entropy']:.3f} gr="
-                               + "/".join(f"{v01_grad.get(k, 0.0):.2g}" for k in
-                                          ("R1_explore", "R2_consistency", "R3_uncertainty",
-                                           "R4_supported", "gate")) + " "
+                               + "/".join(f"{v:.2g}" for v in v01_grad.values()) + " "
                                if v01 is not None else "")
                             + ("".join(f"{k.split('_')[-1]}={v:.3f} " for k, v in
                                        v01["role_losses"].items())

@@ -345,6 +345,8 @@ class GatedAddOn(nn.Module):
         # candidate states (stream units) of the last training forward
         self.keep_candidates = False
         self.last_candidates: Optional[torch.Tensor] = None
+        # T67: h and rms(h) of the last training forward, for outcome scoring
+        self.last_base: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self.out_norm = RMSNorm(dim)
         if force:
             self.out_norm.weight.requires_grad_(False)
@@ -437,6 +439,8 @@ class GatedAddOn(nn.Module):
             out.consensus.detach().float().pow(2).mean(-1), mask).sqrt()
         scale = h.float().pow(2).mean(-1, keepdim=True).sqrt().detach()
         self.last_candidates = None
+        self.last_base = ((h, scale) if getattr(self.sandbox, "wta_deltas", None) is not None
+                          else None)
         if self.keep_candidates and torch.is_grad_enabled():
             deltas = out.trajectories[1:] - x.unsqueeze(0)                  # [4,B,T,D]
             self.last_candidates = h.unsqueeze(0) + (deltas.float() * scale).type_as(h)
@@ -644,11 +648,38 @@ class V2Config:
     sandbox_cand_loss: float = 0.0
     sandbox_explore: float = 0.0
     sandbox_explore_steps: int = 1000
+    # T67 outcome-trained selection (sandbox 0.1.0 / 0.2.0, end placement):
+    # per answer token the candidate whose own output predicts the next token
+    # best wins; branch loss = its CE + sandbox_wta_share x the others' CE,
+    # router loss = NLL of the winner under the gate.  Weight 0 = off.
+    sandbox_wta: float = 0.0
+    sandbox_wta_share: float = 0.1
+    # T67 sandbox 0.2.0: groups x leaves branches, two-level router, optional
+    # Switch-style load balancing over the groups (weight, 0 = off)
+    sandbox_groups_v02: int = 4
+    sandbox_leaves_v02: int = 5
+    sandbox_hidden_ratio_v02: float = 1.25
+    sandbox_balance: float = 0.0
 
     def validate(self) -> "V2Config":
-        if self.sandbox_version not in ("0.0.5", "0.1.0"):
-            raise ValueError(f"sandbox_version must be 0.0.5|0.1.0, got {self.sandbox_version!r}")
-        if self.sandbox_version == "0.1.0":
+        if self.sandbox_version not in ("0.0.5", "0.1.0", "0.2.0"):
+            raise ValueError(f"sandbox_version must be 0.0.5|0.1.0|0.2.0, got {self.sandbox_version!r}")
+        if self.sandbox_wta < 0 or not 0 <= self.sandbox_wta_share <= 1 or self.sandbox_balance < 0:
+            raise ValueError("sandbox_wta and sandbox_balance must be >= 0, "
+                             "sandbox_wta_share in [0, 1]")
+        if self.sandbox_wta > 0 and (self.sandbox_version == "0.0.5"
+                                     or self.addon_layer != -1 or self.addon_layers):
+            raise ValueError("sandbox_wta scores candidates with the output layer: needs "
+                             "sandbox 0.1.0 or 0.2.0 at the end placement (addon_layer -1)")
+        if self.sandbox_version == "0.2.0":
+            if self.sandbox_r3_loss > 0 or self.sandbox_cand_loss > 0:
+                raise ValueError("sandbox 0.2.0 has no R3 and scores its branches with "
+                                 "sandbox_wta; sandbox_r3_loss / sandbox_cand_loss are 0.1.0 only")
+            if self.sandbox_groups_v02 < 1 or self.sandbox_leaves_v02 < 1:
+                raise ValueError("sandbox_groups_v02 and sandbox_leaves_v02 must be >= 1")
+        elif self.sandbox_balance > 0:
+            raise ValueError("sandbox_balance balances the groups of sandbox 0.2.0")
+        if self.sandbox_version in ("0.1.0", "0.2.0"):
             if self.sandbox_select != "soft":
                 raise ValueError(f"sandbox_select must be 'soft' for now, got {self.sandbox_select!r}")
             if self.addon_layers:
@@ -663,15 +694,15 @@ class V2Config:
                                    ("sandbox_out_from_backbone", self.sandbox_out_from_backbone))
                    if on]
             if old:
-                raise ValueError(f"{old} belong to sandbox 0.0.5, not 0.1.0")
+                raise ValueError(f"{old} belong to sandbox 0.0.5, not {self.sandbox_version}")
             if self.sandbox_cand_loss > 0 and (self.addon_layer != -1 or self.addon_layers):
                 raise ValueError("sandbox_cand_loss scores each candidate with the output "
                                  "layer: needs the end placement (addon_layer -1)")
         for k in ("sandbox_r3_loss", "sandbox_cand_loss", "sandbox_explore"):
             if getattr(self, k) < 0:
                 raise ValueError(f"{k} must be >= 0, got {getattr(self, k)}")
-            if getattr(self, k) > 0 and self.sandbox_version != "0.1.0":
-                raise ValueError(f"{k} is a role objective of the sandbox 0.1.0")
+            if getattr(self, k) > 0 and self.sandbox_version == "0.0.5":
+                raise ValueError(f"{k} is a role objective of the sandbox 0.1.0 / 0.2.0")
         if self.sandbox_explore_steps < 0:
             raise ValueError(f"sandbox_explore_steps must be >= 0, got {self.sandbox_explore_steps}")
         if self.lora_r < 0:
@@ -723,6 +754,10 @@ class V2Config:
         return [self.addon_layer] if self.addon_layer > 0 else []
 
     def sandbox_kwargs(self) -> Dict:
+        if self.sandbox_version == "0.2.0":
+            return dict(version="0.2.0", heads=self.sandbox_heads,
+                        groups=self.sandbox_groups_v02, leaves=self.sandbox_leaves_v02,
+                        hidden_ratio=self.sandbox_hidden_ratio_v02)
         if self.sandbox_version == "0.1.0":
             return dict(version="0.1.0", heads=self.sandbox_heads,
                         hidden_ratio=self.sandbox_hidden_ratio_v01,
@@ -833,6 +868,11 @@ class EkdantLM(nn.Module):
         if cfg.addon == "sandbox" and cfg.sandbox_cand_loss > 0:
             for s in self._all_sites():
                 s.keep_candidates = True
+        for b in self.sandboxes():
+            if isinstance(b, SandboxV01):
+                b.wta = cfg.sandbox_wta > 0
+                if hasattr(b, "balance"):
+                    b.balance = cfg.sandbox_balance > 0
         # T51: L2 reads the model's own states, which are cached with the
         # backbone's (``L2Cache``), so generation keeps the KV cache
         self.needs_full_context = False
@@ -905,6 +945,10 @@ class EkdantLM(nn.Module):
             loss = F.cross_entropy(
                 logits[:, :-1].reshape(-1, logits.size(-1)).float(),
                 labels[:, 1:].reshape(-1), ignore_index=-100)
+            if self.training and self.cfg.sandbox_version != "0.0.5":
+                # the next-token loss alone, comparable with the baseline's log;
+                # out.loss also holds the role / outcome-training terms (T67)
+                aux["lm_ce"] = loss.detach()
             rhos = [a["spread_ratio"] for a in per_site if "spread_ratio" in a]
             if rhos:
                 # the spread floor applies at every site
@@ -917,7 +961,7 @@ class EkdantLM(nn.Module):
         if use_cache:
             aux["past_key_values"] = out.past_key_values
             if self.cfg.addon == "sandbox" and (self.cfg.sandbox_context
-                                                or self.cfg.sandbox_version == "0.1.0"):
+                                                or self.cfg.sandbox_version != "0.0.5"):
                 aux["past_key_values"] = L2Cache(
                     out.past_key_values, [s.last_ctx for s in self._all_sites()])
         return ModelOutput(logits=logits, loss=loss, aux=aux)
@@ -966,6 +1010,33 @@ class EkdantLM(nn.Module):
                 cl = torch.stack(terms).mean()
                 aux["loss_cand"] = cl.detach()
                 total = total + cfg.sandbox_cand_loss * cl
+        if cfg.sandbox_wta > 0 and bool(keep.any()):
+            tgt = labels[:, 1:][keep]
+            for s in self._all_sites():
+                box = s.sandbox
+                if s.last_base is None or getattr(box, "wta_deltas", None) is None:
+                    continue
+                h, scale = s.last_base
+                # each candidate scored by its own next-token loss (one at a time: memory)
+                ce = torch.stack([F.cross_entropy(
+                    self.lm.lm_head((h + (d.float() * scale).type_as(h))[:, :-1][keep]).float(),
+                    tgt, reduction="none") for d in box.wta_deltas])         # [K,N]
+                win = ce.detach().argmin(0)                                   # [N]
+                is_win = (torch.arange(ce.shape[0], device=ce.device)[:, None] == win).float()
+                share = is_win + cfg.sandbox_wta_share * (1.0 - is_win)
+                branch = (ce[1:] * share[1:]).sum(0).mean()     # h (row 0) is not a branch
+                lp = box.wta_logp(keep)                                       # [N,K]
+                router = F.nll_loss(lp, win)
+                total = total + cfg.sandbox_wta * (branch + router)
+                aux["wta_win_h"] = (win == 0).float().mean().detach()
+                aux["wta_router_acc"] = (lp.detach().argmax(-1) == win).float().mean()
+                aux["wta_gain"] = (ce[0] - ce.min(0).values).mean().detach()
+                s.last_base = None
+        if cfg.sandbox_balance > 0:
+            bal = [b.last_balance for b in boxes if getattr(b, "last_balance", None) is not None]
+            if bal:
+                aux["balance"] = torch.stack(bal).mean().detach()
+                total = total + cfg.sandbox_balance * torch.stack(bal).mean()
         ents = [b.last_entropy for b in boxes
                 if b.explore_weight > 0 and b.last_entropy is not None]
         if ents:

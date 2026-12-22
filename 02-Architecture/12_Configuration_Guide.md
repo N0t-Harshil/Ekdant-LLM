@@ -38,6 +38,8 @@ Flags (`python -m ekdant.train --task gen …`): `--variant {baseline,sandbox}`,
 | `sandbox_gate_hidden_v01` | 256 | width of the selection gate |
 | `sandbox_select` | `"soft"` | weighted selection (hard selection is a later phase; anything else is refused) |
 | `max_answer` | **768** in `ekdant_v0.1.0.json` (512 elsewhere) | 512 kept only 41.4 % of the reasoning rows, 768 keeps 94.4 % |
+| `sandbox_wta`, `sandbox_wta_share` | 0, 0.1 (`--wta`; 1.0 in `ekdant_v0.2.0.json`) | T67 outcome-trained selection: the candidate whose own output predicts the next token best wins and the router learns to pick it; sandbox 0.1.0 / 0.2.0, end placement only |
+| `sandbox_groups_v02`, `sandbox_leaves_v02`, `sandbox_hidden_ratio_v02`, `sandbox_balance` | 4, 5, 1.25, 0 (`--balance`; 0.01 in `ekdant_v0.2.0.json`) | sandbox 0.2.0 (`sandbox_version "0.2.0"`, note 31): branch tree and Switch-style balancing over its groups |
 | `sandbox_r3_loss`, `sandbox_cand_loss`, `sandbox_explore`, `sandbox_explore_steps` | 0, 0, 0, 1000 (set by `--r3-loss`, `--cand-loss`, `--explore`, `--explore-steps`) | role objectives (spec 30, "Role objectives"); `cand_loss` needs `addon_layer` −1; all three need `sandbox_version` 0.1.0 |
 
 With `sandbox_version` 0.1.0 the debate keys above are unused, and `validate()` refuses `addon_layers`, `sandbox_confidence`, `sandbox_aligned`, `sandbox_train_passes` > 1, `gate_force`, `sandbox_free_views`, `sandbox_out_from_backbone`.

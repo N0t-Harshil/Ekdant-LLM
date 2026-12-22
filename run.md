@@ -100,6 +100,37 @@ The comparison is architecture-matched, not parameter-matched: the sandbox arm
 has 19.59M more parameters and does more work per token. Say so next to every
 number.
 
+## A3u. Sandbox v0.2.0 (branch tree) and outcome-trained selection (T67) — built, not yet trained
+
+**What (2026-12-22, note [31](04-Model-DeepDive/31_Sandbox_v0.2.0_Branch_Tree.md)):**
+v0.2.0 replaces the four named reviewers by 4 groups x 5 specialist branches
+and a two-level router; per answer token the candidate whose own output
+predicts the next token best wins, the winner is trained most and the router
+learns to pick it (`--wta`). The same outcome training can be switched on for
+v0.1.0. Both need the end placement. 25,603,801 add-on parameters.
+
+**Why:** v0.1.0's judge only learned from the mixture's loss, and the first
+finished run (`v010_end_s17`, A3t) looks like extra capacity fitted to
+MedQuAD (sandbox off: MedQuAD 3.666 -> 3.831, MedLFQA 6.937 -> 6.861).
+
+**Runs (Colab T4, same settings as A3t, one seed):** the baseline (missing so
+far), v0.1.0 + outcome training, v0.2.0. Compare all against the baseline;
+`v010_end_s17` (v0.1.0 without outcome training) is the reference for what
+outcome training adds.
+
+```bash
+T4="--task gen --stage1 reasoning --medlfqa --batch-size 2 --grad-accum 16 --epochs 1 --ft-epochs 3 --min-free-gb 10 --log-every 20 --gen-batch 8"
+python -m ekdant.train $T4 --config configs/ekdant_v0.1.0.json --variant baseline --out $RUNS/v010_base_s17
+python -m ekdant.train $T4 --config configs/ekdant_v0.1.0.json --variant sandbox --addon-layer -1 --l2-warmup 200 --wta 1.0 --out $RUNS/v011_wta_s17
+python -m ekdant.train $T4 --config configs/ekdant_v0.2.0.json --variant sandbox --addon-layer -1 --l2-warmup 200 --out $RUNS/v020_end_s17
+python -m ekdant.gen_eval compare $RUNS/v010_base_s17 $RUNS/v010_end_s17 $RUNS/v011_wta_s17 $RUNS/v020_end_s17
+```
+
+Watch in the log: `h=` (how often the original wins), `acc=` (router picks
+the winner), `gain=` (winner better than the original, in nats), `balance=`
+(1 = groups used evenly). Outcome scoring adds 5-6 output-head passes over the
+answer tokens per step, so these runs are slower than A3t's.
+
 ## A3t. Ekdant v0.1.0: the sandbox v0.1.0 and the text-generation protocol (T64) — built, not yet trained
 
 **What changed (2026-11-18, spec [30](04-Model-DeepDive/30_L2_v6_Roles_Spec.md), plan [30a](04-Model-DeepDive/30a_L2_v6_Roles_Plan.md)):**
